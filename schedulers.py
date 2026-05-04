@@ -80,9 +80,6 @@ def srtf(processes):
     gantt = []
     prev_pid = None
 
-    # figure out the time range we need to simulate
-    max_possible = max(p.arrival_time for p in procs) + sum(p.burst_time for p in procs)
-
     while completed_count < n:
         # find processes that have arrived and still have remaining time
         available = [p for p in procs if p.arrival_time <= current_time and p.remaining_time > 0]

@@ -133,7 +133,9 @@ class SchedulerGUI:
                                         show="headings", height=12)
         for col in ("PID", "AT", "BT", "ST", "CT", "TAT", "WT", "RT"):
             self.result_tree.heading(col, text=col)
-            self.result_tree.column(col, width=65, anchor="center")
+            # PID column wider to show full algorithm names in header rows
+            w = 260 if col == "PID" else 65
+            self.result_tree.column(col, width=w, anchor="center")
         self.result_tree.pack(fill="both", expand=True, padx=5, pady=5)
 
         # Averages label
@@ -141,12 +143,23 @@ class SchedulerGUI:
                                   bg="white", anchor="w", justify="left")
         self.avg_label.pack(fill="x", padx=10, pady=5)
 
-        # Tab 2: Gantt Chart
+        # Tab 2: Gantt Chart (with scrollbar for multiple charts)
         self.gantt_tab = tk.Frame(self.notebook, bg="white")
         self.notebook.add(self.gantt_tab, text="Gantt Chart")
 
-        self.gantt_canvas = tk.Canvas(self.gantt_tab, bg="white", height=120)
+        self.gantt_canvas = tk.Canvas(self.gantt_tab, bg="white")
+        self.gantt_scrollbar = ttk.Scrollbar(self.gantt_tab, orient="vertical", command=self.gantt_canvas.yview)
+        self.gantt_canvas.configure(yscrollcommand=self.gantt_scrollbar.set)
+        self.gantt_scrollbar.pack(side="right", fill="y")
         self.gantt_canvas.pack(fill="both", expand=True, padx=5, pady=5)
+
+        # enable mouse wheel scrolling on the gantt canvas
+        self.gantt_canvas.bind("<MouseWheel>", lambda e: self.gantt_canvas.yview_scroll(-1 * (e.delta // 120), "units"))
+
+        # store last gantt data so we can redraw on resize
+        self._last_gantt_data = None  # single: (gantt, name) or multi: list of (gantt, name)
+        self._gantt_multi = False
+        self.gantt_canvas.bind("<Configure>", self._on_gantt_resize)
 
         # Tab 3: Comparison
         self.compare_tab = tk.Frame(self.notebook, bg="white")
@@ -290,6 +303,9 @@ class SchedulerGUI:
             if quantum is None:
                 return
 
+        # reset comparison so we don't mix results from different inputs
+        self.comparison_results = {}
+
         procs, gantt, name = self.run_algorithm(processes, algo, quantum)
         self.display_table(procs, name)
         self.draw_gantt(gantt, name)
@@ -317,7 +333,7 @@ class SchedulerGUI:
 
         # reset comparison for a fresh full run
         self.comparison_results = {}
-        last_procs, last_gantt, last_name = None, None, None
+        all_results = []  # list of (procs, gantt, name)
 
         for key in ["FCFS", "SJF", "SRTF", "RR", "Priority"]:
             procs, gantt, name = self.run_algorithm(processes, key, quantum)
@@ -326,10 +342,10 @@ class SchedulerGUI:
             avg_tat = sum(p.turnaround_time for p in procs) / n
             avg_rt = sum(p.response_time for p in procs) / n
             self.comparison_results[name] = (avg_wt, avg_tat, avg_rt)
-            last_procs, last_gantt, last_name = procs, gantt, name
+            all_results.append((procs, gantt, name))
 
-        self.display_table(last_procs, last_name)
-        self.draw_gantt(last_gantt, last_name)
+        self.display_all_tables(all_results)
+        self.draw_all_gantt(all_results)
         self.display_comparison(self.comparison_results)
         self.notebook.select(2)  # show comparison tab
 
@@ -359,59 +375,126 @@ class SchedulerGUI:
                  f"Avg Response Time: {avg_rt:.2f}"
         )
 
+    def display_all_tables(self, all_results):
+        """Show process tables for ALL algorithms in the treeview."""
+        for item in self.result_tree.get_children():
+            self.result_tree.delete(item)
+
+        avg_lines = []
+
+        for procs, gantt, name in all_results:
+            # insert algorithm header as a separator row
+            self.result_tree.insert("", "end", values=(
+                f"--- {name}", "", "", "", "", "", "", ""
+            ), tags=("header",))
+
+            sorted_procs = sorted(procs, key=lambda p: p.pid)
+            for p in sorted_procs:
+                self.result_tree.insert("", "end", values=(
+                    p.pid, p.arrival_time, p.burst_time, p.start_time,
+                    p.completion_time, p.turnaround_time, p.waiting_time, p.response_time
+                ))
+
+            n = len(sorted_procs)
+            avg_tat = sum(p.turnaround_time for p in sorted_procs) / n
+            avg_wt = sum(p.waiting_time for p in sorted_procs) / n
+            avg_rt = sum(p.response_time for p in sorted_procs) / n
+            avg_lines.append(f"{name}:  Avg TAT={avg_tat:.2f}  |  Avg WT={avg_wt:.2f}  |  Avg RT={avg_rt:.2f}")
+
+        # style the header rows
+        self.result_tree.tag_configure("header", background="#2c3e50", foreground="white",
+                                       font=("Segoe UI", 10, "bold"))
+
+        self.avg_label.config(text="\n".join(avg_lines))
+
     def draw_gantt(self, gantt, name):
-        """Draw a Gantt chart on the canvas."""
+        """Draw a single Gantt chart on the canvas."""
+        self._last_gantt_data = (gantt, name)
+        self._gantt_multi = False
+        self._render_gantt_charts([(gantt, name)])
+
+    def draw_all_gantt(self, all_results):
+        """Draw Gantt charts for all algorithms stacked vertically."""
+        gantt_list = [(gantt, name) for _, gantt, name in all_results]
+        self._last_gantt_data = gantt_list
+        self._gantt_multi = True
+        self._render_gantt_charts(gantt_list)
+
+    def _render_gantt_charts(self, gantt_list):
+        """Render one or more Gantt charts on the scrollable canvas."""
         self.gantt_canvas.delete("all")
 
-        if not gantt:
-            self.gantt_canvas.create_text(200, 60, text="No data", font=("Segoe UI", 12))
+        if not gantt_list:
             return
 
-        # title
-        self.gantt_canvas.create_text(10, 15, text=f"{name} - Gantt Chart",
-                                      font=("Segoe UI", 11, "bold"), anchor="w")
-
-        total_time = gantt[-1][2]
-        start_x = 40
-        y_top = 40
-        bar_h = 40
-        # scale to fit canvas
         canvas_w = max(self.gantt_canvas.winfo_width(), 600) - 80
-        scale = canvas_w / max(total_time, 1)
-
         colors = ["#3498db", "#2ecc71", "#e74c3c", "#f39c12", "#9b59b6",
                   "#1abc9c", "#e67e22", "#34495e", "#d35400", "#c0392b"]
-        pid_colors = {}
-        color_idx = 0
+        chart_height = 100  # height per chart block
+        y_offset = 0
 
-        for pid, start, end in gantt:
-            x1 = start_x + start * scale
-            x2 = start_x + end * scale
+        for gantt, name in gantt_list:
+            if not gantt:
+                self.gantt_canvas.create_text(200, y_offset + 50, text=f"{name}: No data",
+                                              font=("Segoe UI", 12))
+                y_offset += chart_height
+                continue
 
-            if pid == "IDLE":
-                fill = "#bdc3c7"
-            else:
-                if pid not in pid_colors:
-                    pid_colors[pid] = colors[color_idx % len(colors)]
-                    color_idx += 1
-                fill = pid_colors[pid]
+            # title
+            self.gantt_canvas.create_text(10, y_offset + 15,
+                                          text=f"{name} - Gantt Chart",
+                                          font=("Segoe UI", 11, "bold"), anchor="w")
 
-            # draw bar
-            self.gantt_canvas.create_rectangle(x1, y_top, x2, y_top + bar_h,
-                                               fill=fill, outline="white", width=2)
-            # label
-            mid_x = (x1 + x2) / 2
-            label = str(pid) if pid != "IDLE" else "IDLE"
-            self.gantt_canvas.create_text(mid_x, y_top + bar_h / 2, text=label,
-                                          font=("Segoe UI", 9, "bold"), fill="white")
-            # start time tick
-            self.gantt_canvas.create_text(x1, y_top + bar_h + 15, text=str(start),
+            total_time = gantt[-1][2]
+            start_x = 40
+            y_top = y_offset + 35
+            bar_h = 35
+            scale = canvas_w / max(total_time, 1)
+
+            pid_colors = {}
+            color_idx = 0
+
+            for pid, start, end in gantt:
+                x1 = start_x + start * scale
+                x2 = start_x + end * scale
+
+                if pid == "IDLE":
+                    fill = "#bdc3c7"
+                else:
+                    if pid not in pid_colors:
+                        pid_colors[pid] = colors[color_idx % len(colors)]
+                        color_idx += 1
+                    fill = pid_colors[pid]
+
+                self.gantt_canvas.create_rectangle(x1, y_top, x2, y_top + bar_h,
+                                                   fill=fill, outline="white", width=2)
+                mid_x = (x1 + x2) / 2
+                label = str(pid) if pid != "IDLE" else "IDLE"
+                self.gantt_canvas.create_text(mid_x, y_top + bar_h / 2, text=label,
+                                              font=("Segoe UI", 9, "bold"), fill="white")
+                self.gantt_canvas.create_text(x1, y_top + bar_h + 12, text=str(start),
+                                              font=("Segoe UI", 8), anchor="n")
+
+            # final end time
+            last_x = start_x + gantt[-1][2] * scale
+            self.gantt_canvas.create_text(last_x, y_top + bar_h + 12,
+                                          text=str(gantt[-1][2]),
                                           font=("Segoe UI", 8), anchor="n")
 
-        # final end time
-        last_x = start_x + gantt[-1][2] * scale
-        self.gantt_canvas.create_text(last_x, y_top + bar_h + 15, text=str(gantt[-1][2]),
-                                      font=("Segoe UI", 8), anchor="n")
+            y_offset += chart_height
+
+        # update scroll region to fit all charts
+        self.gantt_canvas.configure(scrollregion=(0, 0, canvas_w + 80, y_offset + 10))
+
+    def _on_gantt_resize(self, event):
+        """Redraw the Gantt chart(s) when the canvas is resized."""
+        if self._last_gantt_data is None:
+            return
+        if self._gantt_multi:
+            self._render_gantt_charts(self._last_gantt_data)
+        else:
+            gantt, name = self._last_gantt_data
+            self._render_gantt_charts([(gantt, name)])
 
     def display_comparison(self, comparison):
         """Show comparison table."""
